@@ -14,7 +14,7 @@ on:
         options:
         - "11.6.189"
         - "13.6.97"
-        default: '9.4.146.24'
+        default: '11.6.189'
         required: true
       wrap_new:
         description: 'wrap new/delete'
@@ -32,32 +32,32 @@ on:
       build_ohos:
         description: 'Build for OHOS platform'
         type: boolean
-        default: true
+        default: false
         required: false
       build_ios:
         description: 'Build for iOS platform'
         type: boolean
-        default: true
+        default: false
         required: false
       build_windows:
         description: 'Build for Windows platform'
         type: boolean
-        default: true
+        default: false
         required: false
       build_macos:
         description: 'Build for MacOS platform'
         type: boolean
-        default: true
+        default: false
         required: false
       build_macos_silicon:
         description: 'Build for MacOS(silicon) platform'
         type: boolean
-        default: true
+        default: false
         required: false
       build_linux:
         description: 'Build for Linux platform'
         type: boolean
-        default: true
+        default: false
         required: false
   
 
