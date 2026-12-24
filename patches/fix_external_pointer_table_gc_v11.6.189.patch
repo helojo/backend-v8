@@ -1,0 +1,135 @@
+diff --git a/src/heap/incremental-marking.cc b/src/heap/incremental-marking.cc
+index aed2438..70c948a 100644
+--- a/src/heap/incremental-marking.cc
++++ b/src/heap/incremental-marking.cc
+@@ -289,9 +289,9 @@ void IncrementalMarking::StartMarkingMajor() {
+   is_compacting_ = major_collector_->StartCompaction(
+       MarkCompactCollector::StartCompactionMode::kIncremental);
+ 
+-#ifdef V8_COMPRESS_POINTERS
++#ifdef V8_ENABLE_SANDBOX
+   isolate()->external_pointer_table().StartCompactingIfNeeded();
+-#endif  // V8_COMPRESS_POINTERS
++#endif  // V8_ENABLE_SANDBOX
+ 
+   if (heap_->cpp_heap()) {
+     TRACE_GC(heap()->tracer(),
+diff --git a/src/heap/mark-compact.cc b/src/heap/mark-compact.cc
+index 7674618..5b57767 100644
+--- a/src/heap/mark-compact.cc
++++ b/src/heap/mark-compact.cc
+@@ -2915,7 +2915,7 @@ void MarkCompactCollector::ClearNonLiveReferences() {
+ 
+   MarkDependentCodeForDeoptimization();
+ 
+-#ifdef V8_ENABLE_SANDBOX
++#ifdef V8_COMPRESS_POINTERS
+   {
+     TRACE_GC(heap()->tracer(),
+              GCTracer::Scope::MC_SWEEP_EXTERNAL_POINTER_TABLE);
+@@ -2927,7 +2927,7 @@ void MarkCompactCollector::ClearNonLiveReferences() {
+       isolate()->shared_external_pointer_table().SweepAndCompact(isolate());
+     }
+   }
+-#endif  // V8_ENABLE_SANDBOX
++#endif  // V8_COMPRESS_POINTERS
+ 
+   {
+     TRACE_GC(heap()->tracer(), GCTracer::Scope::MC_CLEAR_JOIN_JOB);
+diff --git a/src/heap/marking-visitor-inl.h b/src/heap/marking-visitor-inl.h
+index ada78f2..5fcd117 100644
+--- a/src/heap/marking-visitor-inl.h
++++ b/src/heap/marking-visitor-inl.h
+@@ -152,14 +152,18 @@ void MarkingVisitorBase<ConcreteVisitor, MarkingState>::VisitCodeTarget(
+ template <typename ConcreteVisitor, typename MarkingState>
+ void MarkingVisitorBase<ConcreteVisitor, MarkingState>::VisitExternalPointer(
+     HeapObject host, ExternalPointerSlot slot, ExternalPointerTag tag) {
+-#ifdef V8_ENABLE_SANDBOX
+-  DCHECK_NE(tag, kExternalPointerNullTag);
+-  ExternalPointerHandle handle = slot.Relaxed_LoadHandle();
+-  ExternalPointerTable* table = IsSharedExternalPointerType(tag)
+-                                    ? shared_external_pointer_table_
+-                                    : external_pointer_table_;
+-  table->Mark(handle, slot.address());
+-#endif  // V8_ENABLE_SANDBOX
++#ifdef V8_COMPRESS_POINTERS
++  if (V8_ENABLE_SANDBOX_BOOL || tag == kArrayBufferExtensionTag) {
++    DCHECK_NE(tag, kExternalPointerNullTag);
++    ExternalPointerHandle handle = base::AsAtomic32::Relaxed_Load(
++        reinterpret_cast<ExternalPointerHandle*>(slot.address()));
++    if (handle == kNullExternalPointerHandle) return;
++    ExternalPointerTable* table = IsSharedExternalPointerType(tag)
++                                      ? shared_external_pointer_table_
++                                      : external_pointer_table_;
++    table->Mark(handle, slot.address());
++  }
++#endif  // V8_COMPRESS_POINTERS
+ }
+ 
+ // ===========================================================================
+diff --git a/src/heap/marking-visitor.h b/src/heap/marking-visitor.h
+index 2fee17a..a64cb99 100644
+--- a/src/heap/marking-visitor.h
++++ b/src/heap/marking-visitor.h
+@@ -57,12 +57,12 @@ class MarkingVisitorBase : public ConcurrentHeapVisitor<int, ConcreteVisitor> {
+         should_mark_shared_heap_(heap->isolate()->is_shared_space_isolate()),
+         code_flushing_increase_(code_flushing_increase),
+         isolate_in_background_(heap->isolate()->IsIsolateInBackground())
+-#ifdef V8_ENABLE_SANDBOX
++#ifdef V8_COMPRESS_POINTERS
+         ,
+         external_pointer_table_(&heap->isolate()->external_pointer_table()),
+         shared_external_pointer_table_(
+             &heap->isolate()->shared_external_pointer_table())
+-#endif  // V8_ENABLE_SANDBOX
++#endif  // V8_COMPRESS_POINTERS
+   {
+   }
+ 
+@@ -208,10 +208,10 @@ class MarkingVisitorBase : public ConcurrentHeapVisitor<int, ConcreteVisitor> {
+   const bool should_mark_shared_heap_;
+   const uint16_t code_flushing_increase_;
+   const bool isolate_in_background_;
+-#ifdef V8_ENABLE_SANDBOX
++#ifdef V8_COMPRESS_POINTERS
+   ExternalPointerTable* const external_pointer_table_;
+   ExternalPointerTable* const shared_external_pointer_table_;
+-#endif  // V8_ENABLE_SANDBOX
++#endif  // V8_COMPRESS_POINTERS
+ };
+ 
+ template <typename ConcreteVisitor, typename MarkingState>
+diff --git a/src/objects/objects-body-descriptors-inl.h b/src/objects/objects-body-descriptors-inl.h
+index 83a14d3..c2370cb 100644
+--- a/src/objects/objects-body-descriptors-inl.h
++++ b/src/objects/objects-body-descriptors-inl.h
+@@ -390,7 +390,7 @@ class JSArrayBuffer::BodyDescriptor final : public BodyDescriptorBase {
+     // JSArrayBuffer instances contain raw data that the GC does not know about.
+     IteratePointers(obj, kPropertiesOrHashOffset, kEndOfTaggedFieldsOffset, v);
+     IterateJSObjectBodyImpl(map, obj, kHeaderSize, object_size, v);
+-    v->VisitExternalPointer(map, obj.RawExternalPointerField(kExtensionOffset),
++    v->VisitExternalPointer(obj, obj.RawExternalPointerField(kExtensionOffset),
+                             kArrayBufferExtensionTag);
+   }
+ 
+diff --git a/src/sandbox/external-pointer-table.cc b/src/sandbox/external-pointer-table.cc
+index eb6b7f1..0a38876 100644
+--- a/src/sandbox/external-pointer-table.cc
++++ b/src/sandbox/external-pointer-table.cc
+@@ -109,8 +109,14 @@ uint32_t ExternalPointerTable::SweepAndCompact(Isolate* isolate) {
+       ExternalPointerHandle* handle_location =
+           reinterpret_cast<ExternalPointerHandle*>(
+               payload.ExtractEvacuationEntryHandleLocation());
+-      ResolveEvacuationEntryDuringSweeping(i, handle_location,
+-                                           start_of_evacuation_area);
++      if (*handle_location == kNullExternalPointerHandle) {
++        at(i).MakeFreelistEntry(current_freelist_head);
++        current_freelist_head = i;
++        current_freelist_length++;
++      } else {
++        ResolveEvacuationEntryDuringSweeping(i, handle_location,
++                                             start_of_evacuation_area);
++      }
+     } else if (!payload.HasMarkBitSet()) {
+       static_assert(
+           (kExternalPointerFreeEntryTag & kExternalPointerMarkBit) == 0,

@@ -72,7 +72,11 @@ cd ~/v8/v8
 if [ "$VERSION_GE_9_0" = false ]; then
 ./build/install-build-deps-android.sh
 fi
-git checkout refs/tags/$VERSION
+CHECKOUT_TAG="$VERSION"
+if [ "$VERSION" == "11.6.189" ] && ! git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
+  CHECKOUT_TAG="11.6.189.22"
+fi
+git checkout "refs/tags/$CHECKOUT_TAG" || exit 1
 
 echo "=====[ fix DEPS ]===="
 node -e "const fs = require('fs'); fs.writeFileSync('./DEPS', fs.readFileSync('./DEPS', 'utf-8').replace(\"Var('chromium_url') + '/external/github.com/kennethreitz/requests.git'\", \"'https://github.com/kennethreitz/requests'\"));"
@@ -84,8 +88,13 @@ gclient sync
 # git apply --cached $GITHUB_WORKSPACE/patches/builtins-puerts.patches
 # git checkout -- .
 
-if [ "$VERSION" == "11.6.189" ]; then 
-  node $GITHUB_WORKSPACE/node-script/do-gitpatch.js -p $GITHUB_WORKSPACE/patches/android_enable_16kb_v11.6.189.patch
+if [[ "$VERSION" == 11.6.189* ]]; then
+  echo "=====[ Patching V8 $VERSION ]====="
+  git apply --check "$GITHUB_WORKSPACE/patches/android_enable_16kb_v11.6.189.patch" || exit 1
+  node "$GITHUB_WORKSPACE/node-script/do-gitpatch.js" -p "$GITHUB_WORKSPACE/patches/android_enable_16kb_v11.6.189.patch"
+  git apply --check "$GITHUB_WORKSPACE/patches/fix_external_pointer_table_gc_v11.6.189.patch" || exit 1
+  node "$GITHUB_WORKSPACE/node-script/do-gitpatch.js" -p "$GITHUB_WORKSPACE/patches/fix_external_pointer_table_gc_v11.6.189.patch"
+  git diff --cached --stat
 fi
 
 CXX_SETTING="use_custom_libcxx=false"
@@ -177,7 +186,7 @@ find out.gn/ -type f -name v8cc -exec cp "{}" output/v8/Bin/Android/x86_64 \;
 find out.gn/ -type f -name mksnapshot -exec cp "{}" output/v8/Bin/Android/x86_64 \;
 
 echo "=====[ Building V8 x86 ]====="
-if [ "$VERSION" == "11.6.189"  ]; then 
+if [[ "$VERSION" == 11.6.189* ]]; then 
     gn gen out.gn/x86.release --args="$COMMON_ARGS
     target_cpu=\"x86\"
     v8_target_cpu=\"x86\""
