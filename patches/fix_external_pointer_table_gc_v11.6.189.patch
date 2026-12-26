@@ -1,37 +1,23 @@
 diff --git a/src/heap/heap.cc b/src/heap/heap.cc
-index c88c264..acfa2d7 100644
+index c88c264..4809f12 100644
 --- a/src/heap/heap.cc
 +++ b/src/heap/heap.cc
-@@ -109,6 +109,7 @@
- #include "src/objects/slots-inl.h"
- #include "src/objects/visitors.h"
- #include "src/regexp/regexp.h"
-+#include "src/sandbox/external-pointer-table-inl.h"
- #include "src/snapshot/embedded/embedded-data.h"
- #include "src/snapshot/serializer-deserializer.h"
- #include "src/snapshot/snapshot.h"
-@@ -589,6 +590,20 @@ GarbageCollector Heap::SelectGarbageCollector(AllocationSpace space,
+@@ -589,6 +589,14 @@ GarbageCollector Heap::SelectGarbageCollector(AllocationSpace space,
      return GarbageCollector::MARK_COMPACTOR;
    }
  
 +#ifdef V8_COMPRESS_POINTERS
-+  {
-+    const ExternalPointerTable& ept = isolate_->external_pointer_table();
-+    const uint32_t ept_capacity = ept.capacity();
-+    const uint32_t ept_freelist = ept.freelist_length();
-+    const uint32_t ept_used =
-+        ept_capacity > ept_freelist ? ept_capacity - ept_freelist : 0;
-+    if (ept_used >= external_pointer_table_gc_threshold_) {
-+      *reason = "external pointer table limit reached";
-+      return GarbageCollector::MARK_COMPACTOR;
-+    }
++  if (isolate_->external_pointer_table().ApproximateUsedEntriesCount() >=
++      external_pointer_table_gc_threshold_) {
++    *reason = "external pointer table limit reached";
++    return GarbageCollector::MARK_COMPACTOR;
 +  }
 +#endif  // V8_COMPRESS_POINTERS
 +
    DCHECK(!v8_flags.single_generation);
    DCHECK(!v8_flags.gc_global);
    // Default
-@@ -596,6 +611,23 @@ GarbageCollector Heap::SelectGarbageCollector(AllocationSpace space,
+@@ -596,6 +604,20 @@ GarbageCollector Heap::SelectGarbageCollector(AllocationSpace space,
    return YoungGenerationCollector();
  }
  
@@ -42,13 +28,10 @@ index c88c264..acfa2d7 100644
 +      static_cast<uint32_t>(kMaxExternalPointers) - kHeadroom;
 +  uint32_t doubled =
 +      live_entries <= (kMaxThreshold / 2) ? live_entries * 2 : kMaxThreshold;
-+  uint32_t with_headroom = live_entries <= kMaxThreshold
++  uint32_t with_headroom = live_entries <= (kMaxThreshold - kHeadroom)
 +                               ? live_entries + kHeadroom
 +                               : kMaxThreshold;
-+  uint32_t next = doubled > with_headroom ? doubled : with_headroom;
-+  if (next < kHeadroom) next = kHeadroom;
-+  if (next > kMaxThreshold) next = kMaxThreshold;
-+  external_pointer_table_gc_threshold_ = next;
++  external_pointer_table_gc_threshold_ = std::max(doubled, with_headroom);
 +}
 +#endif  // V8_COMPRESS_POINTERS
 +
@@ -56,7 +39,7 @@ index c88c264..acfa2d7 100644
    gc_state_.store(state, std::memory_order_relaxed);
  }
 diff --git a/src/heap/heap.h b/src/heap/heap.h
-index ea71b9c..5b69d8a 100644
+index ea71b9c..f02c877 100644
 --- a/src/heap/heap.h
 +++ b/src/heap/heap.h
 @@ -739,6 +739,10 @@ class Heap final {
@@ -70,13 +53,14 @@ index ea71b9c..5b69d8a 100644
    void CompactWeakArrayLists();
  
    V8_EXPORT_PRIVATE void AddRetainedMap(Handle<NativeContext> context,
-@@ -2308,6 +2312,13 @@ class Heap final {
+@@ -2308,6 +2312,14 @@ class Heap final {
    // The size of objects in old generation after the last MarkCompact GC.
    size_t old_generation_size_at_last_gc_{0};
  
 +#ifdef V8_COMPRESS_POINTERS
 +  static constexpr uint32_t kInitialExternalPointerTableGCThreshold =
-+      4 * 1024 * 1024 / kExternalPointerTableEntrySize;
++      (4u * 1024u * 1024u) /
++      static_cast<uint32_t>(kExternalPointerTableEntrySize);
 +  uint32_t external_pointer_table_gc_threshold_ =
 +      kInitialExternalPointerTableGCThreshold;
 +#endif  // V8_COMPRESS_POINTERS
@@ -206,10 +190,26 @@ index 83a14d3..c2370cb 100644
    }
  
 diff --git a/src/sandbox/external-pointer-table.cc b/src/sandbox/external-pointer-table.cc
-index eb6b7f1..0a38876 100644
+index eb6b7f1..010a35e 100644
 --- a/src/sandbox/external-pointer-table.cc
 +++ b/src/sandbox/external-pointer-table.cc
-@@ -109,8 +109,14 @@ uint32_t ExternalPointerTable::SweepAndCompact(Isolate* isolate) {
+@@ -26,6 +26,15 @@ void ExternalPointerTable::Init() {
+ 
+ void ExternalPointerTable::TearDown() { TearDownTable(); }
+ 
++uint32_t ExternalPointerTable::ApproximateUsedEntriesCount() const {
++  if (!is_initialized()) return 0;
++  uint32_t current_freelist_length = freelist_length();
++  uint32_t current_capacity = capacity();
++  return current_capacity > current_freelist_length
++             ? current_capacity - current_freelist_length
++             : 0;
++}
++
+ uint32_t ExternalPointerTable::SweepAndCompact(Isolate* isolate) {
+   // There must not be any entry allocations while the table is being swept as
+   // that would not be safe. Set the freelist to this special marker value to
+@@ -109,8 +118,14 @@ uint32_t ExternalPointerTable::SweepAndCompact(Isolate* isolate) {
        ExternalPointerHandle* handle_location =
            reinterpret_cast<ExternalPointerHandle*>(
                payload.ExtractEvacuationEntryHandleLocation());
@@ -226,3 +226,17 @@ index eb6b7f1..0a38876 100644
      } else if (!payload.HasMarkBitSet()) {
        static_assert(
            (kExternalPointerFreeEntryTag & kExternalPointerMarkBit) == 0,
+diff --git a/src/sandbox/external-pointer-table.h b/src/sandbox/external-pointer-table.h
+index 4a70eea..483e6db 100644
+--- a/src/sandbox/external-pointer-table.h
++++ b/src/sandbox/external-pointer-table.h
+@@ -331,6 +331,9 @@ class V8_EXPORT_PRIVATE ExternalPointerTable
+   // This is expected to be called at the start of the GC marking phase.
+   void StartCompactingIfNeeded();
+ 
++  // Returns an approximate number of currently allocated (non-free) entries.
++  uint32_t ApproximateUsedEntriesCount() const;
++
+  private:
+   // Required for Isolate::CheckIsolateLayout().
+   friend class Isolate;

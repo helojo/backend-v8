@@ -158,6 +158,10 @@ verify_lib() {
       echo "ERROR: ExternalPointerTable::SweepAndCompact not referenced by mark-compact.o in $lib_path"
       exit 1
     fi
+    if ! "$nm_bin" -A "$lib_path" | grep -E "heap\.o[/:)]" | grep -q "ApproximateUsedEntriesCount"; then
+      echo "ERROR: ExternalPointerTable::ApproximateUsedEntriesCount not referenced by heap.o in $lib_path"
+      exit 1
+    fi
   fi
   echo "=====[ Verified $abi: OK ]====="
   ls -lh "$lib_path"
