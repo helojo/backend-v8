@@ -103,6 +103,7 @@ if [ "$NEW_WRAP" == "with_new_wrap" ]; then
   echo "=====[ wrap new delete ]====="
   CXX_SETTING="use_custom_libcxx=true"
 fi
+echo "=====[ Build config: VERSION=$VERSION NEW_WRAP=$NEW_WRAP $CXX_SETTING ]====="
 
 # node $GITHUB_WORKSPACE/node-script/patchs.js . $VERSION $NEW_WRAP
 
