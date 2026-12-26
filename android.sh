@@ -2,6 +2,7 @@
 
 VERSION=$1
 NEW_WRAP=$2
+TARGET_ABI=${3:-all}
 
 [ -z "$GITHUB_WORKSPACE" ] && GITHUB_WORKSPACE="$( cd "$( dirname "$0" )"/.. && pwd )"
 
@@ -103,7 +104,7 @@ if [ "$NEW_WRAP" == "with_new_wrap" ]; then
   echo "=====[ wrap new delete ]====="
   CXX_SETTING="use_custom_libcxx=true"
 fi
-echo "=====[ Build config: VERSION=$VERSION NEW_WRAP=$NEW_WRAP $CXX_SETTING ]====="
+echo "=====[ Build config: VERSION=$VERSION NEW_WRAP=$NEW_WRAP TARGET_ABI=$TARGET_ABI $CXX_SETTING ]====="
 
 # node $GITHUB_WORKSPACE/node-script/patchs.js . $VERSION $NEW_WRAP
 
@@ -129,15 +130,49 @@ COMMON_ARGS="
     thin_lto_enable=true
 "
 
+verify_lib() {
+  local abi="$1"
+  local lib_path="$2"
+  local llvm_bin="$(pwd)/third_party/llvm-build/Release+Asserts/bin"
+  local ar_bin="$llvm_bin/llvm-ar"
+  local nm_bin="$llvm_bin/llvm-nm"
+  [ -x "$ar_bin" ] || ar_bin="ar"
+  [ -x "$nm_bin" ] || nm_bin="nm"
+
+  if [ ! -s "$lib_path" ]; then
+    echo "ERROR: missing or empty $lib_path"
+    exit 1
+  fi
+  if [ "$NEW_WRAP" != "with_new_wrap" ]; then
+    if "$ar_bin" t "$lib_path" | grep -Eq '^(stdexcept|exception|new)\.o/?$'; then
+      echo "ERROR: unexpected custom libc++ objects bundled in $lib_path (NEW_WRAP=$NEW_WRAP)"
+      exit 1
+    fi
+    if "$nm_bin" "$lib_path" | grep -q "__puerts_wrap__"; then
+      echo "ERROR: unexpected __puerts_wrap__ symbols in $lib_path (NEW_WRAP=$NEW_WRAP)"
+      exit 1
+    fi
+  fi
+  if [[ "$VERSION" == 11.6.189* ]] && ( [ "$abi" == "arm64-v8a" ] || [ "$abi" == "x86_64" ] ); then
+    if ! "$nm_bin" -A "$lib_path" | grep -E "mark-compact\.o[/:)]" | grep -q "SweepAndCompact"; then
+      echo "ERROR: ExternalPointerTable::SweepAndCompact not referenced by mark-compact.o in $lib_path"
+      exit 1
+    fi
+  fi
+  echo "=====[ Verified $abi: OK ]====="
+  ls -lh "$lib_path"
+}
+
+if [ "$TARGET_ABI" == "all" ] || [ "$TARGET_ABI" == "arm64-v8a" ]; then
 echo "=====[ Building V8 arm64 ]====="
 
 gn gen out.gn/arm64.release --args="$COMMON_ARGS
     target_cpu=\"arm64\"
     v8_target_cpu=\"arm64\"
-    v8_enable_webassembly=false"
+    v8_enable_webassembly=false" || exit 1
 
 ninja -C out.gn/arm64.release -t clean
-ninja -v -C out.gn/arm64.release v8_monolith
+ninja -v -C out.gn/arm64.release v8_monolith || exit 1
 
 mkdir -p output/v8/Lib/Android/arm64-v8a
 if [ "$NEW_WRAP" == "with_new_wrap" ]; then
@@ -145,17 +180,20 @@ if [ "$NEW_WRAP" == "with_new_wrap" ]; then
   bash $GITHUB_WORKSPACE/rename_symbols_posix.sh arm64 output/v8/Lib/Android/arm64-v8a/
 fi
 cp out.gn/arm64.release/obj/libv8_monolith.a output/v8/Lib/Android/arm64-v8a/
+verify_lib "arm64-v8a" "output/v8/Lib/Android/arm64-v8a/libv8_monolith.a"
 mkdir -p output/v8/Bin/Android/arm64-v8a
 find out.gn/ -type f -name v8cc -exec cp "{}" output/v8/Bin/Android/arm64-v8a \;
 find out.gn/ -type f -name mksnapshot -exec cp "{}" output/v8/Bin/Android/arm64-v8a \;
+fi
 
+if [ "$TARGET_ABI" == "all" ] || [ "$TARGET_ABI" == "armeabi-v7a" ]; then
 echo "=====[ Building V8 arm ]====="
 gn gen out.gn/arm.release --args="$COMMON_ARGS
     target_cpu=\"arm\"
     v8_target_cpu=\"arm\"
-    v8_enable_webassembly=false"
+    v8_enable_webassembly=false" || exit 1
 ninja -C out.gn/arm.release -t clean
-ninja -v -C out.gn/arm.release v8_monolith
+ninja -v -C out.gn/arm.release v8_monolith || exit 1
 
 mkdir -p output/v8/Lib/Android/armeabi-v7a
 if [ "$NEW_WRAP" == "with_new_wrap" ]; then 
@@ -164,17 +202,20 @@ if [ "$NEW_WRAP" == "with_new_wrap" ]; then
 fi
 
 cp out.gn/arm.release/obj/libv8_monolith.a output/v8/Lib/Android/armeabi-v7a/
+verify_lib "armeabi-v7a" "output/v8/Lib/Android/armeabi-v7a/libv8_monolith.a"
 mkdir -p output/v8/Bin/Android/armeabi-v7a
 find out.gn/ -type f -name v8cc -exec cp "{}" output/v8/Bin/Android/armeabi-v7a \;
 find out.gn/ -type f -name mksnapshot -exec cp "{}" output/v8/Bin/Android/armeabi-v7a \;
+fi
 
+if [ "$TARGET_ABI" == "all" ] || [ "$TARGET_ABI" == "x86_64" ]; then
 echo "=====[ Building V8 x64 ]====="
 gn gen out.gn/x64.release --args="$COMMON_ARGS
     target_cpu=\"x64\"
     v8_target_cpu=\"x64\"
-    v8_enable_webassembly=false"
+    v8_enable_webassembly=false" || exit 1
 ninja -C out.gn/x64.release -t clean
-ninja -v -C out.gn/x64.release v8_monolith
+ninja -v -C out.gn/x64.release v8_monolith || exit 1
 
 mkdir -p output/v8/Lib/Android/x86_64
 if [ "$NEW_WRAP" == "with_new_wrap" ]; then 
@@ -182,23 +223,26 @@ if [ "$NEW_WRAP" == "with_new_wrap" ]; then
   bash $GITHUB_WORKSPACE/rename_symbols_posix.sh x64 output/v8/Lib/Android/x86_64/
 fi
 cp out.gn/x64.release/obj/libv8_monolith.a output/v8/Lib/Android/x86_64/
-mkdir -p output/v8/Bin/Android/x64
+verify_lib "x86_64" "output/v8/Lib/Android/x86_64/libv8_monolith.a"
+mkdir -p output/v8/Bin/Android/x86_64
 find out.gn/ -type f -name v8cc -exec cp "{}" output/v8/Bin/Android/x86_64 \;
 find out.gn/ -type f -name mksnapshot -exec cp "{}" output/v8/Bin/Android/x86_64 \;
+fi
 
+if [ "$TARGET_ABI" == "all" ] || [ "$TARGET_ABI" == "x86" ]; then
 echo "=====[ Building V8 x86 ]====="
 if [[ "$VERSION" == 11.6.189* ]]; then 
     gn gen out.gn/x86.release --args="$COMMON_ARGS
     target_cpu=\"x86\"
-    v8_target_cpu=\"x86\""
+    v8_target_cpu=\"x86\"" || exit 1
 else
     gn gen out.gn/x86.release --args="$COMMON_ARGS
     target_cpu=\"x86\"
     v8_target_cpu=\"x86\"
-    v8_enable_webassembly=false"
+    v8_enable_webassembly=false" || exit 1
 fi
 ninja -C out.gn/x86.release -t clean
-ninja -v -C out.gn/x86.release v8_monolith
+ninja -v -C out.gn/x86.release v8_monolith || exit 1
 
 mkdir -p output/v8/Lib/Android/x86
 if [ "$NEW_WRAP" == "with_new_wrap" ]; then 
@@ -206,7 +250,9 @@ if [ "$NEW_WRAP" == "with_new_wrap" ]; then
   bash $GITHUB_WORKSPACE/rename_symbols_posix.sh x86 output/v8/Lib/Android/x86/
 fi
 cp out.gn/x86.release/obj/libv8_monolith.a output/v8/Lib/Android/x86/
+verify_lib "x86" "output/v8/Lib/Android/x86/libv8_monolith.a"
 mkdir -p output/v8/Bin/Android/x86
 find out.gn/ -type f -name v8cc -exec cp "{}" output/v8/Bin/Android/x86 \;
 find out.gn/ -type f -name mksnapshot -exec cp "{}" output/v8/Bin/Android/x86 \;
+fi
 

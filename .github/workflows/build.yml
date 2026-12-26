@@ -17,7 +17,7 @@ on:
         default: '11.6.189.22'
         required: true
       wrap_new:
-        description: 'wrap new/delete'
+        description: 'wrap new/delete (Egret Android must use without_new_wrap)'
         type: choice
         options:
         - "without_new_wrap"
@@ -64,20 +64,43 @@ on:
 jobs:
   build_android:
     if: github.event.inputs.build_android == 'true'
-    name: Android
+    name: Android (${{ matrix.abi }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a, x86_64, x86]
     steps:
     - uses: actions/checkout@v4
     - name: Run build script
       run: |
         cd $GITHUB_WORKSPACE
         npm i
-        bash ./android.sh ${{github.event.inputs.v8_revision}} ${{github.event.inputs.wrap_new}}
-        mv ~/v8/v8/output/v8 ~/v8/v8/output/v8_${{github.event.inputs.v8_revision}}
+        bash ./android.sh "${{ github.event.inputs.v8_revision }}" "${{ github.event.inputs.wrap_new }}" "${{ matrix.abi }}"
+        mv ~/v8/v8/output/v8 ~/v8/v8/output/v8_${{ github.event.inputs.v8_revision }}
+    - uses: actions/upload-artifact@v4
+      with:
+        name: v8_bin_android_${{ matrix.abi }}
+        path: ~/v8/v8/output/**/*
+
+  package_android:
+    if: github.event.inputs.build_android == 'true'
+    name: Android (Bundle All ABIs)
+    needs: [build_android]
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: v8_bin_android_*
+        merge-multiple: true
+        path: android_bundle
+    - name: Verify bundled ABIs
+      run: |
+        ls -lh android_bundle/v8_${{ github.event.inputs.v8_revision }}/Lib/Android/*/libv8_monolith.a
     - uses: actions/upload-artifact@v4
       with:
         name: v8_bin_android
-        path: ~/v8/v8/output/**/*
+        path: android_bundle/**/*
   # build_android_arm_v8:
   #   if: github.event.inputs.build_android == 'true'
   #   name: Android (arm64-v8a)
