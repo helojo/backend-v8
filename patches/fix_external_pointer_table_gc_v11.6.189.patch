@@ -1,3 +1,89 @@
+diff --git a/src/heap/heap.cc b/src/heap/heap.cc
+index c88c264..acfa2d7 100644
+--- a/src/heap/heap.cc
++++ b/src/heap/heap.cc
+@@ -109,6 +109,7 @@
+ #include "src/objects/slots-inl.h"
+ #include "src/objects/visitors.h"
+ #include "src/regexp/regexp.h"
++#include "src/sandbox/external-pointer-table-inl.h"
+ #include "src/snapshot/embedded/embedded-data.h"
+ #include "src/snapshot/serializer-deserializer.h"
+ #include "src/snapshot/snapshot.h"
+@@ -589,6 +590,20 @@ GarbageCollector Heap::SelectGarbageCollector(AllocationSpace space,
+     return GarbageCollector::MARK_COMPACTOR;
+   }
+ 
++#ifdef V8_COMPRESS_POINTERS
++  {
++    const ExternalPointerTable& ept = isolate_->external_pointer_table();
++    const uint32_t ept_capacity = ept.capacity();
++    const uint32_t ept_freelist = ept.freelist_length();
++    const uint32_t ept_used =
++        ept_capacity > ept_freelist ? ept_capacity - ept_freelist : 0;
++    if (ept_used >= external_pointer_table_gc_threshold_) {
++      *reason = "external pointer table limit reached";
++      return GarbageCollector::MARK_COMPACTOR;
++    }
++  }
++#endif  // V8_COMPRESS_POINTERS
++
+   DCHECK(!v8_flags.single_generation);
+   DCHECK(!v8_flags.gc_global);
+   // Default
+@@ -596,6 +611,23 @@ GarbageCollector Heap::SelectGarbageCollector(AllocationSpace space,
+   return YoungGenerationCollector();
+ }
+ 
++#ifdef V8_COMPRESS_POINTERS
++void Heap::UpdateExternalPointerTableGCThreshold(uint32_t live_entries) {
++  constexpr uint32_t kHeadroom = kInitialExternalPointerTableGCThreshold;
++  constexpr uint32_t kMaxThreshold =
++      static_cast<uint32_t>(kMaxExternalPointers) - kHeadroom;
++  uint32_t doubled =
++      live_entries <= (kMaxThreshold / 2) ? live_entries * 2 : kMaxThreshold;
++  uint32_t with_headroom = live_entries <= kMaxThreshold
++                               ? live_entries + kHeadroom
++                               : kMaxThreshold;
++  uint32_t next = doubled > with_headroom ? doubled : with_headroom;
++  if (next < kHeadroom) next = kHeadroom;
++  if (next > kMaxThreshold) next = kMaxThreshold;
++  external_pointer_table_gc_threshold_ = next;
++}
++#endif  // V8_COMPRESS_POINTERS
++
+ void Heap::SetGCState(HeapState state) {
+   gc_state_.store(state, std::memory_order_relaxed);
+ }
+diff --git a/src/heap/heap.h b/src/heap/heap.h
+index ea71b9c..5b69d8a 100644
+--- a/src/heap/heap.h
++++ b/src/heap/heap.h
+@@ -739,6 +739,10 @@ class Heap final {
+     return backing_store_bytes_.load(std::memory_order_relaxed);
+   }
+ 
++#ifdef V8_COMPRESS_POINTERS
++  void UpdateExternalPointerTableGCThreshold(uint32_t live_entries);
++#endif  // V8_COMPRESS_POINTERS
++
+   void CompactWeakArrayLists();
+ 
+   V8_EXPORT_PRIVATE void AddRetainedMap(Handle<NativeContext> context,
+@@ -2308,6 +2312,13 @@ class Heap final {
+   // The size of objects in old generation after the last MarkCompact GC.
+   size_t old_generation_size_at_last_gc_{0};
+ 
++#ifdef V8_COMPRESS_POINTERS
++  static constexpr uint32_t kInitialExternalPointerTableGCThreshold =
++      4 * 1024 * 1024 / kExternalPointerTableEntrySize;
++  uint32_t external_pointer_table_gc_threshold_ =
++      kInitialExternalPointerTableGCThreshold;
++#endif  // V8_COMPRESS_POINTERS
++
+   // The size of global memory after the last MarkCompact GC.
+   size_t global_memory_at_last_gc_ = 0;
+ 
 diff --git a/src/heap/incremental-marking.cc b/src/heap/incremental-marking.cc
 index aed2438..70c948a 100644
 --- a/src/heap/incremental-marking.cc
@@ -15,10 +101,10 @@ index aed2438..70c948a 100644
    if (heap_->cpp_heap()) {
      TRACE_GC(heap()->tracer(),
 diff --git a/src/heap/mark-compact.cc b/src/heap/mark-compact.cc
-index 7674618..5b57767 100644
+index 7674618..ca6954a 100644
 --- a/src/heap/mark-compact.cc
 +++ b/src/heap/mark-compact.cc
-@@ -2915,7 +2915,7 @@ void MarkCompactCollector::ClearNonLiveReferences() {
+@@ -2915,19 +2915,21 @@ void MarkCompactCollector::ClearNonLiveReferences() {
  
    MarkDependentCodeForDeoptimization();
  
@@ -27,7 +113,14 @@ index 7674618..5b57767 100644
    {
      TRACE_GC(heap()->tracer(),
               GCTracer::Scope::MC_SWEEP_EXTERNAL_POINTER_TABLE);
-@@ -2927,7 +2927,7 @@ void MarkCompactCollector::ClearNonLiveReferences() {
+     // External pointer table sweeping needs to happen before evacuating live
+     // objects as it may perform table compaction, which requires objects to
+     // still be at the same location as during marking.
+-    isolate()->external_pointer_table().SweepAndCompact(isolate());
++    uint32_t num_live_entries =
++        isolate()->external_pointer_table().SweepAndCompact(isolate());
++    heap()->UpdateExternalPointerTableGCThreshold(num_live_entries);
+     if (isolate()->owns_shareable_data()) {
        isolate()->shared_external_pointer_table().SweepAndCompact(isolate());
      }
    }
